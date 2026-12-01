@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from app.selection import Candidate, select
+from app.selection import Candidate, select, evaluate
 
 def candidate(n, size=4_000_000_000, category=1, authorized=True, freeleech=False):
     return Candidate(format(n, "040x"),size,category,authorized,freeleech)
@@ -39,3 +39,12 @@ class SelectionTests(unittest.TestCase):
         self.s.torznab_categories = []
         self.assertEqual(self.plan([a,b,c]), [])
         self.assertEqual(self.plan([candidate(4)]), [candidate(4)])
+
+    def test_decision_report(self):
+        a,b,c = candidate(1),candidate(2,2000000000),candidate(3,authorized=False)
+        chosen,reasons = evaluate([a,b,c],self.s,free_bytes=20000000000000)
+        self.assertEqual(chosen,[a])
+        self.assertEqual(reasons,["Sélectionné","Taille hors limites","Partage non autorisé"])
+        chosen,reasons = evaluate([a],self.s,free_bytes=None)
+        self.assertEqual(chosen,[])
+        self.assertEqual(reasons,["Capacité disque inconnue"])
