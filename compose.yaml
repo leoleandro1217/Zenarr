@@ -1,0 +1,11 @@
+services:
+  zenarr:
+    build: .
+    ports:
+      - '127.0.0.1:8095:8095'
+    env_file: .env
+    volumes:
+      - config:/config
+    restart: unless-stopped
+volumes:
+  config:
