@@ -8,6 +8,7 @@ class Candidate:
     category: int
     authorized: bool = False
     freeleech: bool = False
+    category_scheme: str = "native"
 
 def select(candidates, settings, existing_hashes=(), used_bytes=0,
            free_bytes=None, active_downloads=0, account_freeleech=False,
@@ -24,7 +25,15 @@ def select(candidates, settings, existing_hashes=(), used_bytes=0,
         h = c.infohash.lower()
         if len(h) not in (40,64) or any(x not in "0123456789abcdef" for x in h):
             continue
-        if not c.authorized or c.category not in {1,2,3,4,5,6,7,10}:
+        if not c.authorized:
+            continue
+        if c.category_scheme == "torznab":
+            if c.category not in getattr(settings, "torznab_categories", ()):
+                continue
+        elif c.category_scheme == "native":
+            if c.category not in {1,2,3,4,5,6,7,10}:
+                continue
+        else:
             continue
         if not int(settings.min_gb*1e9) <= c.size <= int(settings.max_gb*1e9):
             continue
