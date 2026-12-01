@@ -29,3 +29,13 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(self.plan([a],download_allowed=False),[])
         self.assertEqual(self.plan([a],active_downloads=10),[])
         self.assertEqual(self.plan([a,b],used_bytes=9_996_000_000_000),[a])
+
+    def test_torznab_categories(self):
+        self.s.torznab_categories = [2000]
+        a = Candidate("1"*40, 3500000000, 2000, True, True, "torznab")
+        b = Candidate("2"*40, 3500000000, 3000, True, True, "torznab")
+        c = Candidate("3"*40, 3500000000, 2000, False, True, "torznab")
+        self.assertEqual(self.plan([a,b,c]), [a])
+        self.s.torznab_categories = []
+        self.assertEqual(self.plan([a,b,c]), [])
+        self.assertEqual(self.plan([candidate(4)]), [candidate(4)])
