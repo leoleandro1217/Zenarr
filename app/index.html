@@ -15,7 +15,7 @@
 <script>
 const el=id=>document.getElementById(id),fmt=n=>Number.isFinite(n)?n.toLocaleString('fr-FR',{maximumFractionDigits:2}):'—';
 let settings=null,busy=false;
-async function get(path){const r=await fetch('/api/'+path,{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);return r.json()}
+async function get(path){const r=await fetch('/api/'+path,{cache:'no-store'});if(!r.ok){const d=await r.json().catch(()=>({}));throw Error(d.detail||'HTTP '+r.status)}return r.json()}
 function put(id,v){el(id).textContent=v}
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{for(const t of document.querySelectorAll('nav button')){t.classList.toggle('active',t===b);el(t.dataset.page).classList.toggle('hidden',t!==b)}});
 const defs={min_gb:['Taille minimale (Go)',0.01],max_gb:['Taille maximale (Go)',0.01],quota_tb:['Quota (To)',0.01],reserve_tb:['Réserve libre (To)',0],concurrency:['Téléchargements simultanés',1],interval_minutes:['Intervalle (min)',15],category:['Catégorie qBittorrent'],freeleech:['Freeleech']};
