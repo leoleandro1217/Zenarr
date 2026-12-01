@@ -111,3 +111,35 @@ async def qb():
             return {"count":len(rows),"bytes":sum(int(x.get("size",0)) for x in rows),"seeding":sum(x.get("progress")==1 for x in rows)}
     except Exception:
         raise HTTPException(502,"qBittorrent connection failed")
+
+from app.selection import Candidate, select
+
+class ManifestEntry(BaseModel):
+    infohash: str
+    size: int = Field(gt=0)
+    category: int
+    authorized: bool = False
+    freeleech: bool = False
+
+class Simulation(BaseModel):
+    candidates: list[ManifestEntry] = Field(max_length=1000)
+    free_bytes: int = Field(ge=0)
+    used_bytes: int = Field(ge=0)
+    active_downloads: int = Field(ge=0)
+    existing_hashes: list[str] = Field(default_factory=list, max_length=100000)
+
+@app.post("/api/simulation", dependencies=[Depends(auth)])
+def simulate(request: Simulation):
+    profile = status.get("profile")
+    if not profile:
+        raise HTTPException(503, "C411 profile unavailable")
+    chosen = select([Candidate(**c.model_dump()) for c in request.candidates],
+                    get_settings(), existing_hashes=request.existing_hashes,
+                    used_bytes=request.used_bytes, free_bytes=request.free_bytes,
+                    active_downloads=request.active_downloads,
+                    account_freeleech=profile["freeleech"],
+                    download_allowed=profile["allowed"])
+    return {"dry_run": True, "count": len(chosen),
+            "bytes": sum(c.size for c in chosen),
+            "selected": [c.infohash for c in chosen],
+            "note": "User-supplied manifest and capacity; no live downloads."}
