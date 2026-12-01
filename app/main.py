@@ -100,7 +100,7 @@ async def lifespan(app):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
-app = FastAPI(title="Zenarr", version="0.1.0-alpha", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Zenarr", version="0.1.1-alpha", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 @app.get("/", dependencies=[Depends(auth)])
 def home():
@@ -312,57 +312,46 @@ async def storage():
     except Exception as e:
         raise HTTPException(502,diagnostic("qBittorrent","storage",e))
 
-async def probe_address(host, family):
-    result = {"dns":False,"tcp_443":False,"https":False}
-    loop = asyncio.get_running_loop()
+@app.get("/api/simulation/context", dependencies=[Depends(auth)])
+async def simulation_context():
+    """Fetch read-only inventory; only trust capacity for the default save path."""
+    v = connection_values()
+    url = v["QB_URL"].rstrip("/")
+    if not url:
+        raise HTTPException(503,"QB_URL not configured")
+    settings = get_settings()
     try:
-        records = await asyncio.wait_for(loop.getaddrinfo(host,443,family=family,type=socket.SOCK_STREAM),5)
-        addresses = list(dict.fromkeys(r[4][0] for r in records))
-        result["dns"] = True
-        result["addresses"] = addresses
+        async with httpx.AsyncClient(base_url=url, timeout=15, follow_redirects=False,
+                                     headers={"Origin":url,"Referer":url+"/"}, trust_env=False) as c:
+            await qb_login(c, v["QB_USERNAME"], v["QB_PASSWORD"])
+            async def read(path, params=None):
+                r = await c.get(path,params=params)
+                r.raise_for_status()
+                return r.json()
+            rows = await read("/api/v2/torrents/info")
+            categories = await read("/api/v2/torrents/categories")
+            preferences = await read("/api/v2/app/preferences")
+            main = await read("/api/v2/sync/maindata",{"rid":0})
+        import posixpath
+        default_path = preferences.get("save_path") or ""
+        category = categories.get(settings.category)
+        category_path = (category or {}).get("savePath") or default_path
+        if category_path and not category_path.startswith("/") and default_path.startswith("/"):
+            category_path = posixpath.join(default_path,category_path)
+        same_path = bool(category is not None and default_path.startswith("/") and
+                         category_path.startswith("/") and
+                         posixpath.normpath(default_path)==posixpath.normpath(category_path))
+        free = main.get("server_state",{}).get("free_space_on_disk")
+        if type(free) is not int or free < 0 or not same_path:
+            free = None
+        local = [x for x in rows if x.get("category")==settings.category]
+        return {"category":settings.category,"category_exists":category is not None,
+                "category_path":category_path,"default_path":default_path,
+                "free_bytes":free,"used_bytes":sum(int(x["size"]) for x in local),
+                "existing_hashes":[x["hash"] for x in rows],
+                "active_downloads":sum(x.get("progress",0)<1 for x in rows),
+                "note":"Incomplete torrents are counted conservatively as active. Disk capacity is unknown when save paths differ."}
+    except HTTPException:
+        raise
     except Exception as e:
-        result["error"] = {"stage":"DNS","type":type(e).__name__,"errno":getattr(e,"errno",None),"message":str(e)}
-        return result
-    attempts = []
-    for address in addresses[:4]:
-        writer = None
-        entry = {"address":address,"tcp_443":False,"https":False}
-        try:
-            reader, writer = await asyncio.wait_for(asyncio.open_connection(address,443,family=family),4)
-            entry["tcp_443"] = True
-            result["tcp_443"] = True
-            await asyncio.wait_for(writer.start_tls(ssl.create_default_context(),server_hostname=host),5)
-            entry["https"] = True
-            result["https"] = True
-            writer.write(("HEAD / HTTP/1.1\r\nHost: "+host+"\r\nConnection: close\r\n\r\n").encode("ascii"))
-            await asyncio.wait_for(writer.drain(),3)
-            line = await asyncio.wait_for(reader.readline(),5)
-            parts = line.decode("ascii",errors="replace").split()
-            if len(parts)>=2 and parts[0].startswith("HTTP/") and parts[1].isdigit():
-                entry["http_status"] = int(parts[1])
-                result["http_status"] = int(parts[1])
-        except Exception as e:
-            entry["error"] = {"stage":"HTTPS" if entry["tcp_443"] else "TCP","type":type(e).__name__,"errno":getattr(e,"errno",None),"message":str(e)}
-        finally:
-            if writer:
-                writer.close()
-                try:
-                    await asyncio.wait_for(writer.wait_closed(),1)
-                except Exception:
-                    pass
-        attempts.append(entry)
-        if entry.get("http_status"):
-            break
-    result["attempts"] = attempts
-    return result
-
-@app.post("/api/connections/test-network", dependencies=[Depends(auth)])
-async def network_probe():
-    probes = [("c411_ipv4","c411.org",socket.AF_INET),("c411_ipv6","c411.org",socket.AF_INET6),("google_ipv4","www.google.com",socket.AF_INET),("google_ipv6","www.google.com",socket.AF_INET6)]
-    async def bounded(host,family):
-        try:
-            return await asyncio.wait_for(probe_address(host,family),22)
-        except TimeoutError:
-            return {"error":{"stage":"probe","type":"TimeoutError","message":"Diagnostic exceeded 22 seconds"}}
-    results = await asyncio.gather(*(bounded(host,family) for _,host,family in probes))
-    return dict(zip((name for name,_,_ in probes),results))
+        raise HTTPException(502,diagnostic("qBittorrent","simulation context",e))
