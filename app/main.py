@@ -34,6 +34,7 @@ class Settings(BaseModel):
     interval_minutes: int = Field(15, ge=15)
     freeleech: str = Field("prefer", pattern="^(ignore|prefer|only)$")
     category: str = "Divers"
+    destination_mode: str = Field("custom", pattern="^(default|custom)$")
     torznab_categories: list[int] = Field(default_factory=lambda: [1000,2000,3000,4000,4050,7000,8010], max_length=1000)
     dry_run: bool = True
 
@@ -101,7 +102,7 @@ async def lifespan(app):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
-app = FastAPI(title="Zenarr", version="0.1.2-alpha", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Zenarr", version="0.1.3-alpha", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 @app.get("/", dependencies=[Depends(auth)])
 def home():
@@ -124,7 +125,7 @@ def get_settings():
 
 @app.put("/api/settings", dependencies=[Depends(auth)])
 def set_settings(s: Settings):
-    if s.min_gb > s.max_gb or not s.dry_run:
+    if s.min_gb > s.max_gb or not s.dry_run or (s.destination_mode == "custom" and not s.category.strip()):
         raise HTTPException(400, "Invalid size range or dry run disabled; alpha is read-only")
     with db() as c:
         c.execute("INSERT OR REPLACE INTO settings VALUES (1,?)",(s.model_dump_json(),))
@@ -140,6 +141,25 @@ async def qb_login(client, username, password):
     if not version.text.strip().startswith("v"):
         raise HTTPException(502,"qBittorrent / version: unexpected response")
 
+def destination_category(settings):
+    return "" if settings.destination_mode == "default" else settings.category
+
+@app.get("/api/qbittorrent/categories", dependencies=[Depends(auth)])
+async def qb_categories():
+    url = connection("QB_URL").rstrip("/")
+    if not url:
+        raise HTTPException(503,"QB_URL not configured")
+    try:
+        async with httpx.AsyncClient(base_url=url, timeout=15, follow_redirects=False, headers={"Origin":url,"Referer":url+"/"}, trust_env=False) as c:
+            await qb_login(c, connection("QB_USERNAME"), connection("QB_PASSWORD"))
+            r = await c.get("/api/v2/torrents/categories")
+            r.raise_for_status()
+            return {"categories": sorted(r.json().keys(), key=str.casefold)}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(502,diagnostic("qBittorrent","categories",e))
+
 @app.get("/api/qbittorrent", dependencies=[Depends(auth)])
 async def qb():
     url = connection("QB_URL").rstrip("/")
@@ -148,9 +168,11 @@ async def qb():
     try:
         async with httpx.AsyncClient(base_url=url, timeout=15, headers={"Origin":url,"Referer":url+"/"}, trust_env=False) as c:
             await qb_login(c, connection("QB_USERNAME"), connection("QB_PASSWORD"))
-            r = await c.get("/api/v2/torrents/info",params={"category":get_settings().category})
+            r = await c.get("/api/v2/torrents/info")
             r.raise_for_status()
             rows = r.json()
+            category = destination_category(get_settings())
+            rows = [x for x in rows if x.get("category") == category]
             return {"count":len(rows),"bytes":sum(int(x.get("size",0)) for x in rows),"seeding":sum(x.get("progress")==1 for x in rows)}
     except HTTPException:
         raise
@@ -336,7 +358,8 @@ async def simulation_context():
             main = await read("/api/v2/sync/maindata",{"rid":0})
         import posixpath
         default_path = preferences.get("save_path") or ""
-        category = categories.get(settings.category)
+        target = destination_category(settings)
+        category = categories.get(target) if target else {}
         category_path = (category or {}).get("savePath") or default_path
         if category_path and not category_path.startswith("/") and default_path.startswith("/"):
             category_path = posixpath.join(default_path,category_path)
@@ -346,13 +369,13 @@ async def simulation_context():
         free = main.get("server_state",{}).get("free_space_on_disk")
         if type(free) is not int or free < 0 or not same_path:
             free = None
-        local = [x for x in rows if x.get("category")==settings.category]
-        return {"category":settings.category,"category_exists":category is not None,
+        local = [x for x in rows if x.get("category")==target]
+        return {"category":target,"destination_mode":settings.destination_mode,"category_exists":category is not None,
                 "category_path":category_path,"default_path":default_path,
                 "free_bytes":free,"used_bytes":sum(int(x["size"]) for x in local),
                 "existing_hashes":[x["hash"] for x in rows],
                 "active_downloads":sum(x.get("progress",0)<1 for x in rows),
-                "note":"Incomplete torrents are counted conservatively as active. Disk capacity is unknown when save paths differ."}
+                "note":"Les torrents incomplets sont comptés comme actifs. Le volume déclaré inclut tous les torrents de la destination, pas uniquement ceux de Zenarr. La capacité est inconnue si les chemins diffèrent."}
     except HTTPException:
         raise
     except Exception as e:
