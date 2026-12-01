@@ -129,6 +129,16 @@ def set_settings(s: Settings):
         c.execute("INSERT OR REPLACE INTO settings VALUES (1,?)",(s.model_dump_json(),))
     return s
 
+async def qb_login(client, username, password):
+    r = await client.post("/api/v2/auth/login", data={"username":username,"password":password})
+    r.raise_for_status()
+    if not (r.status_code == 204 or (r.status_code == 200 and r.text.strip() == "Ok.")):
+        raise HTTPException(502,"qBittorrent / login: unexpected response (HTTP "+str(r.status_code)+", "+("empty body" if not r.content else "non-success body")+")")
+    version = await client.get("/api/v2/app/version")
+    version.raise_for_status()
+    if not version.text.strip().startswith("v"):
+        raise HTTPException(502,"qBittorrent / version: unexpected response")
+
 @app.get("/api/qbittorrent", dependencies=[Depends(auth)])
 async def qb():
     url = connection("QB_URL").rstrip("/")
@@ -136,9 +146,7 @@ async def qb():
         raise HTTPException(503,"QB_URL not configured")
     try:
         async with httpx.AsyncClient(base_url=url, timeout=15, headers={"Origin":url,"Referer":url+"/"}, trust_env=False) as c:
-            r = await c.post("/api/v2/auth/login",data={"username":connection("QB_USERNAME"),"password":connection("QB_PASSWORD")})
-            r.raise_for_status()
-            if r.text.strip() != "Ok.": raise HTTPException(502,"qBittorrent / login: credentials rejected or unexpected login response")
+            await qb_login(c, connection("QB_USERNAME"), connection("QB_PASSWORD"))
             r = await c.get("/api/v2/torrents/info",params={"category":get_settings().category})
             r.raise_for_status()
             rows = r.json()
@@ -287,10 +295,7 @@ async def storage():
         raise HTTPException(503,"QB_URL not configured")
     try:
         async with httpx.AsyncClient(base_url=url, timeout=15, follow_redirects=False, headers={"Origin":url,"Referer":url+"/"}, trust_env=False) as c:
-            r = await c.post("/api/v2/auth/login",data={"username":v["QB_USERNAME"],"password":v["QB_PASSWORD"]})
-            r.raise_for_status()
-            if r.text.strip() != "Ok.":
-                raise ValueError()
+            await qb_login(c, v["QB_USERNAME"], v["QB_PASSWORD"])
             r = await c.get("/api/v2/sync/maindata",params={"rid":0})
             r.raise_for_status()
             data = r.json()
@@ -302,5 +307,36 @@ async def storage():
                     "category_free_bytes":None,
                     "scope":"qBittorrent default save path",
                     "note":"Category storage may be on another filesystem; not a verified quota input."}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(502,diagnostic("qBittorrent","storage",e))
+
+@app.post("/api/connections/test-network", dependencies=[Depends(auth)])
+async def network_probe():
+    host = "c411.org"
+    result = {"host":host,"dns":False,"tcp_443":False,"https":False}
+    try:
+        addresses = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(host,443,type=socket.SOCK_STREAM),8)
+        result["dns"] = True
+        result["ipv4"] = any(a[0]==socket.AF_INET for a in addresses)
+        result["ipv6"] = any(a[0]==socket.AF_INET6 for a in addresses)
+    except Exception as e:
+        result["error"] = "DNS: "+type(e).__name__
+        return result
+    try:
+        _, writer = await asyncio.wait_for(asyncio.open_connection(host,443),8)
+        writer.close()
+        await writer.wait_closed()
+        result["tcp_443"] = True
+    except Exception as e:
+        result["error"] = "TCP: "+type(e).__name__
+        return result
+    try:
+        async with httpx.AsyncClient(timeout=10,trust_env=False,follow_redirects=False) as c:
+            r = await c.get("https://c411.org/api/user/profile")
+        result["https"] = True
+        result["http_status"] = r.status_code
+    except Exception as e:
+        result["error"] = diagnostic("C411","HTTPS without credentials",e)
+    return result
