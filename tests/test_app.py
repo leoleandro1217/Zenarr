@@ -9,7 +9,7 @@ os.environ["ZENARR_PASSWORD"] = "test-only-password"
 os.environ.pop("C411_API_KEY", None)
 
 from fastapi.testclient import TestClient
-from app.main import app
+from app.main import app, Settings, destination_category
 
 class AppTests(unittest.TestCase):
     def setUp(self):
@@ -39,6 +39,18 @@ class AppTests(unittest.TestCase):
     def test_read_only(self):
         r = self.client.put("/api/settings", auth=self.auth, json={"dry_run": False})
         self.assertEqual(r.status_code, 400)
+
+    def test_destination_modes(self):
+        self.assertEqual(destination_category(Settings()), "Divers")
+        self.assertEqual(destination_category(Settings(destination_mode="default", category="Divers")), "")
+        self.assertEqual(destination_category(Settings(category="Films")), "Films")
+        try:
+            r = self.client.put("/api/settings", auth=self.auth, json={"destination_mode":"default","category":"Divers"})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(self.client.get("/api/settings", auth=self.auth).json()["destination_mode"], "default")
+            self.assertEqual(self.client.put("/api/settings", auth=self.auth, json={"destination_mode":"custom","category":""}).status_code,400)
+        finally:
+            self.client.put("/api/settings", auth=self.auth, json={})
 
     def test_history(self):
         r = self.client.get("/api/history", auth=self.auth)
