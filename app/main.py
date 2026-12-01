@@ -111,7 +111,7 @@ async def lifespan(app):
         planner_task.cancel()
         await asyncio.gather(task, planner_task, return_exceptions=True)
 
-app = FastAPI(title="Zenarr", version="0.1.5-alpha", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Zenarr", version="0.1.6-alpha", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 @app.get("/", dependencies=[Depends(auth)])
 def home():
@@ -506,3 +506,70 @@ async def planner_loop():
         except Exception as e:
             log_plan("Prévisualisation indisponible : "+type(e).__name__)
         await asyncio.sleep(5)
+
+def summarize_torznab_metadata(payload):
+    """Inspect RSS metadata without exposing titles, links, or credentials."""
+    from xml.etree import ElementTree as ET
+    from email.utils import parsedate_to_datetime
+    if len(payload)>2000000 or b"<!DOCTYPE" in payload.upper() or b"<!ENTITY" in payload.upper():
+        raise ValueError("Invalid XML")
+    root = ET.fromstring(payload)
+    if root.tag != "rss" or root.find("./channel") is None:
+        raise ValueError("Expected RSS")
+    items = root.findall("./channel/item")
+    fields, attributes = set(), set()
+    counts = dict(size=0, publication=0, infohash=0, category=0, freeleech=0, license=0)
+    for item in items:
+        fields.update(x.tag.rsplit("}",1)[-1] for x in item)
+        attrs = {}
+        for x in item:
+            if x.tag.rsplit("}",1)[-1] == "attr" and x.get("name"):
+                name = x.get("name").lower()
+                attrs[name] = x.get("value","")
+                attributes.add(name)
+        try:
+            if int(attrs.get("size") or item.findtext("size") or "") > 0:
+                counts["size"] += 1
+        except ValueError:
+            pass
+        try:
+            if parsedate_to_datetime(item.findtext("pubDate") or "").tzinfo is not None:
+                counts["publication"] += 1
+        except (ValueError,TypeError,OverflowError):
+            pass
+        h = attrs.get("infohash","").lower()
+        if len(h) in (40,64) and all(c in "0123456789abcdef" for c in h):
+            counts["infohash"] += 1
+        if attrs.get("category") or item.findtext("category"):
+            counts["category"] += 1
+        if any(k in attrs for k in ("freeleech","downloadvolumefactor","downloadvolume factor")):
+            counts["freeleech"] += 1
+        if any(k in attrs for k in ("license","licence","rights")) or any(x.tag.rsplit("}",1)[-1].lower() in ("license","licence","rights") for x in item):
+            counts["license"] += 1
+    return {"ok":True,"sample_count":len(items),"fields":sorted(fields),"attributes":sorted(attributes),
+            "coverage":counts,"authorized_count":0,
+            "note":"Diagnostic de structure uniquement. Une mention de licence ne constitue pas une vérification des droits. Aucun lien ni fichier torrent récupéré."}
+
+@app.post("/api/connections/test-torznab-metadata", dependencies=[Depends(auth)])
+async def test_torznab_metadata(request: Request):
+    if request.headers.get("sec-fetch-site") == "cross-site":
+        raise HTTPException(403,"Requête intersite refusée")
+    key = connection("C411_API_KEY")
+    if not key:
+        raise HTTPException(400,"Clé API manquante")
+    try:
+        async with httpx.AsyncClient(timeout=15, follow_redirects=False) as c:
+            async with c.stream("GET","https://c411.org/api",
+                params={"t":"search","q":"Creative Commons","limit":10},
+                headers={"Authorization":"Bearer "+key}) as r:
+                r.raise_for_status()
+                payload = bytearray()
+                async for chunk in r.aiter_bytes():
+                    payload.extend(chunk)
+                    if len(payload)>2000000:
+                        raise ValueError("Response too large")
+        return summarize_torznab_metadata(bytes(payload))
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(502,"Torznab HTTP "+str(e.response.status_code))
+    except Exception as e:
+        raise HTTPException(502,diagnostic("Torznab","métadonnées",e))
