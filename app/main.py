@@ -111,7 +111,7 @@ async def lifespan(app):
         planner_task.cancel()
         await asyncio.gather(task, planner_task, return_exceptions=True)
 
-app = FastAPI(title="Zenarr", version="0.1.6-alpha", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Zenarr", version="0.1.6.1-alpha", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 @app.get("/", dependencies=[Depends(auth)])
 def home():
@@ -304,7 +304,7 @@ async def test_torznab():
         raise HTTPException(400,"API key missing")
     try:
         async with httpx.AsyncClient(timeout=15, follow_redirects=False) as c:
-            r = await c.get("https://c411.org/api",params={"t":"caps"},headers={"Authorization":"Bearer "+key})
+            r = await c.get("https://c411.org/api",params={"t":"caps","apikey":key})
             r.raise_for_status()
         if len(r.content)>1000000 or b"<!DOCTYPE" in r.content.upper() or b"<!ENTITY" in r.content.upper():
             raise ValueError()
@@ -560,8 +560,7 @@ async def test_torznab_metadata(request: Request):
     try:
         async with httpx.AsyncClient(timeout=15, follow_redirects=False) as c:
             async with c.stream("GET","https://c411.org/api",
-                params={"t":"search","q":"Creative Commons","limit":10},
-                headers={"Authorization":"Bearer "+key}) as r:
+                params={"t":"search","q":"Creative Commons","limit":10,"apikey":key}) as r:
                 r.raise_for_status()
                 payload = bytearray()
                 async for chunk in r.aiter_bytes():
@@ -572,4 +571,4 @@ async def test_torznab_metadata(request: Request):
     except httpx.HTTPStatusError as e:
         raise HTTPException(502,"Torznab HTTP "+str(e.response.status_code))
     except Exception as e:
-        raise HTTPException(502,diagnostic("Torznab","métadonnées",e))
+        raise HTTPException(502,"Torznab métadonnées : "+type(e).__name__)
