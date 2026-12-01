@@ -100,6 +100,7 @@ async def lifespan(app):
         c.execute("CREATE TABLE IF NOT EXISTS planner (id INTEGER PRIMARY KEY, activated INTEGER, running INTEGER, last_run INTEGER)")
         c.execute("INSERT OR IGNORE INTO planner VALUES (1,NULL,0,NULL)")
         c.execute("CREATE TABLE IF NOT EXISTS planner_log (id INTEGER PRIMARY KEY, ts INTEGER, message TEXT, count INTEGER, bytes INTEGER)")
+        c.execute("CREATE TABLE IF NOT EXISTS planner_report (id INTEGER PRIMARY KEY, data TEXT)")
         c.execute("CREATE TABLE IF NOT EXISTS authorized_catalog (id INTEGER PRIMARY KEY, data TEXT)")
     task = asyncio.create_task(poll())
     planner_task = asyncio.create_task(planner_loop())
@@ -110,7 +111,7 @@ async def lifespan(app):
         planner_task.cancel()
         await asyncio.gather(task, planner_task, return_exceptions=True)
 
-app = FastAPI(title="Zenarr", version="0.1.4-alpha", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Zenarr", version="0.1.5-alpha", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 @app.get("/", dependencies=[Depends(auth)])
 def home():
@@ -187,7 +188,7 @@ async def qb():
     except Exception as e:
         raise HTTPException(502,diagnostic("qBittorrent","login or torrents/info",e))
 
-from app.selection import Candidate, select
+from app.selection import Candidate, select, evaluate
 
 class ManifestEntry(BaseModel):
     infohash: str
@@ -400,8 +401,11 @@ def planner_state():
     with db() as c:
         activated, running, last_run = c.execute("SELECT activated,running,last_run FROM planner WHERE id=1").fetchone()
         row = c.execute("SELECT data FROM authorized_catalog WHERE id=1").fetchone()
+        report = c.execute("SELECT data FROM planner_report WHERE id=1").fetchone()
         logs = c.execute("SELECT ts,message,count,bytes FROM planner_log ORDER BY id DESC LIMIT 50").fetchall()
     return {"activated_at":activated,"running":bool(running),"last_run":last_run,
+            "next_run": (last_run+get_settings().interval_minutes*60 if last_run is not None else int(time.time())) if running else None,
+            "report":json.loads(report[0]) if report else None,
             "catalog_count":len(json.loads(row[0])) if row else 0,
             "logs":[dict(zip(("ts","message","count","bytes"),x)) for x in logs]}
 
@@ -433,13 +437,17 @@ def planner_action(action: str, request: Request):
     with db() as c:
         if action == "start":
             c.execute("UPDATE planner SET activated=COALESCE(activated,?),running=1,last_run=NULL WHERE id=1",(int(time.time()),))
+        elif action == "run":
+            if not c.execute("SELECT running FROM planner WHERE id=1").fetchone()[0]:
+                raise HTTPException(409,"Le planificateur doit être actif")
+            c.execute("UPDATE planner SET last_run=NULL WHERE id=1")
         elif action == "pause":
             c.execute("UPDATE planner SET running=0 WHERE id=1")
         elif action == "reset":
             c.execute("UPDATE planner SET activated=NULL,running=0,last_run=NULL WHERE id=1")
         else:
             raise HTTPException(400,"Action inconnue")
-    log_plan({"start":"Prévisualisation activée","pause":"Prévisualisation en pause","reset":"Activation réinitialisée"}[action])
+    log_plan({"start":"Prévisualisation activée","run":"Exécution immédiate demandée","pause":"Prévisualisation en pause","reset":"Activation réinitialisée"}[action])
     return planner_state()
 
 def filter_catalog(rows, mode, activated):
@@ -460,21 +468,41 @@ async def planner_loop():
                     c.execute("UPDATE planner SET last_run=? WHERE id=1",(now,))
                     row = c.execute("SELECT data FROM authorized_catalog WHERE id=1").fetchone()
                 entries = [CatalogEntry.model_validate(x) for x in json.loads(row[0])] if row else []
-                eligible = filter_catalog(entries,settings.discovery_mode,state["activated_at"])
+                eligible_indices = [i for i,x in enumerate(entries) if filter_catalog([x],settings.discovery_mode,state["activated_at"])]
+                eligible = [entries[i] for i in eligible_indices]
                 profile = status.get("profile")
-                if not eligible:
-                    log_plan("Aucun contenu autorisé correspondant au mode choisi")
-                elif not profile:
-                    log_plan("Profil C411 indisponible")
-                else:
-                    context = await simulation_context()
-                    chosen = select([Candidate(**x.model_dump(exclude={"published_at","title"})) for x in eligible],
+                reasons = ["Hors période de découverte" if x.authorized else "Partage non autorisé" for x in entries]
+                chosen = []
+                message = "Aucun contenu autorisé correspondant au mode choisi"
+                if eligible and not profile:
+                    message = "Profil C411 indisponible"
+                    for i in eligible_indices:
+                        reasons[i] = message
+                elif eligible:
+                    try:
+                        context = await simulation_context()
+                        chosen, decisions = evaluate([Candidate(**x.model_dump(exclude={"published_at","title"})) for x in eligible],
                                     settings,existing_hashes=context["existing_hashes"],
                                     used_bytes=context["used_bytes"],free_bytes=context["free_bytes"],
                                     active_downloads=context["active_downloads"],account_freeleech=profile["freeleech"],
                                     download_allowed=profile["allowed"])
-                    if planner_state()["running"]:
-                        log_plan("Prévisualisation terminée — aucun téléchargement",len(chosen),sum(x.size for x in chosen))
+                        for i,reason in zip(eligible_indices,decisions):
+                            reasons[i] = reason
+                        message = "Prévisualisation terminée — aucun téléchargement"
+                    except Exception:
+                        message = "Inventaire qBittorrent indisponible"
+                        for i in eligible_indices:
+                            reasons[i] = message
+                report = {"ts":now,"mode":settings.discovery_mode,"count":len(chosen),
+                          "bytes":sum(x.size for x in chosen),"entries":[
+                          {"title":x.title,"infohash":x.infohash,"size":x.size,"published_at":x.published_at,
+                           "reason":reason,"selected":reason=="Sélectionné"} for x,reason in zip(entries,reasons)]}
+                with db() as c:
+                    current = c.execute("SELECT activated,running,last_run FROM planner WHERE id=1").fetchone()
+                    if current == (state["activated_at"],1,now):
+                        c.execute("INSERT OR REPLACE INTO planner_report VALUES (1,?)",(json.dumps(report),))
+                        c.execute("INSERT INTO planner_log(ts,message,count,bytes) VALUES (?,?,?,?)",(int(time.time()),message,report["count"],report["bytes"]))
+                        c.execute("DELETE FROM planner_log WHERE id NOT IN (SELECT id FROM planner_log ORDER BY id DESC LIMIT 200)")
         except Exception as e:
             log_plan("Prévisualisation indisponible : "+type(e).__name__)
         await asyncio.sleep(5)
