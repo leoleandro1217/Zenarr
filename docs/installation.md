@@ -2,15 +2,16 @@
 
 Created by LeoLeandro · Built with Nova (ChatGPT)
 
-The alpha is read-only. It collects C411 account statistics and reads qBittorrent category statistics. It does not discover or download torrents.
+Read-only alpha: profile statistics, qBittorrent statistics and manual manifest simulation. No automatic torrent discovery or downloads.
 
-1. Clone the private repository.
-2. Copy .env.example to .env and set a unique long ZENARR_PASSWORD, a fresh C411 profile API key and qBittorrent connection settings. Do not commit .env. Revoke any previously exposed key.
-3. Ensure QB_URL is reachable from the container (use a NAS LAN address or shared Docker network; localhost inside a container is not the NAS).
-4. Run docker compose up -d --build.
-5. The default binding is 127.0.0.1:8095 for safety. Use an authenticated HTTPS reverse proxy or SSH tunnel to access it from another device. Do not expose HTTP Basic authentication directly to the internet.
-6. Sign in as admin with ZENARR_PASSWORD.
+Clone the repository, copy .env.example to .env and set a unique long ZENARR_PASSWORD. Leave connection variables blank if configuring them through the browser.
 
-The GitHub workflow builds AMD64 and ARM64 images after tests pass. Private GHCR images require registry authentication with appropriate package read access. Publication has not yet been verified.
+Run docker compose up -d --build.
 
-Profile gains are account-wide, not attributable solely to Zenarr. No live API integration test has been performed.
+Default port 8095 is bound to localhost. From a workstation use an SSH tunnel: ssh -L 8095:127.0.0.1:8095 USER@NAS_IP and open http://localhost:8095. Alternatively use a trusted HTTPS reverse proxy. Do not expose HTTP Basic authentication directly to the internet.
+
+Sign in as admin with ZENARR_PASSWORD. Open Connexions, enter a fresh C411 key and the qBittorrent URL, username and password. Save, then test each connection. The C411 test checks profile access only. The dashboard polls the profile every minute. Use a reachable LAN address or shared Docker network for qBittorrent.
+
+Secrets are stored in /config/connections.json with mode 0600, not encrypted at rest. Protect the volume and backups. Never commit secrets; revoke previously exposed keys.
+
+The installation wizard, logo asset, Torznab discovery and automated downloads remain unimplemented. GitHub Actions publication and live API connectivity have not been verified. Local build is the fallback.
