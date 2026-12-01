@@ -111,7 +111,7 @@ async def lifespan(app):
         planner_task.cancel()
         await asyncio.gather(task, planner_task, return_exceptions=True)
 
-app = FastAPI(title="Zenarr", version="0.1.8-alpha", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Zenarr", version="0.2.0-alpha", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 @app.get("/", dependencies=[Depends(auth)])
 def home():
@@ -508,13 +508,25 @@ async def planner_loop():
                     c.execute("UPDATE planner SET last_run=? WHERE id=1",(now,))
                     row = c.execute("SELECT data FROM authorized_catalog WHERE id=1").fetchone()
                 entries = [CatalogEntry.model_validate(x) for x in json.loads(row[0])] if row else []
+                remote = {"checked":0,"matched":0,"error":None}
+                if entries:
+                    try:
+                        matches, checked = await refresh_authorized_entries(entries)
+                        remote.update(checked=checked,matched=len(matches))
+                        entries = [matches.get(x.infohash.lower(),x) for x in entries]
+                    except Exception as e:
+                        remote["error"] = "HTTP "+str(e.response.status_code) if isinstance(e,httpx.HTTPStatusError) else type(e).__name__
                 eligible_indices = [i for i,x in enumerate(entries) if filter_catalog([x],settings.discovery_mode,state["activated_at"])]
                 eligible = [entries[i] for i in eligible_indices]
                 profile = status.get("profile")
                 reasons = ["Hors période de découverte" if x.authorized else "Partage non autorisé" for x in entries]
                 chosen = []
                 message = "Aucun contenu autorisé correspondant au mode choisi"
-                if eligible and not profile:
+                if remote["error"]:
+                    message = "Actualisation C411 indisponible : "+remote["error"]
+                    for i in eligible_indices:
+                        reasons[i] = message
+                elif eligible and not profile:
                     message = "Profil C411 indisponible"
                     for i in eligible_indices:
                         reasons[i] = message
@@ -533,13 +545,13 @@ async def planner_loop():
                         message = "Inventaire qBittorrent indisponible"
                         for i in eligible_indices:
                             reasons[i] = message
-                report = {"ts":now,"mode":settings.discovery_mode,"count":len(chosen),
+                report = {"ts":now,"mode":settings.discovery_mode,"remote":remote,"count":len(chosen),
                           "bytes":sum(x.size for x in chosen),"entries":[
                           {"title":x.title,"infohash":x.infohash,"size":x.size,"published_at":x.published_at,
                            "reason":reason,"selected":reason=="Sélectionné"} for x,reason in zip(entries,reasons)]}
                 with db() as c:
                     current = c.execute("SELECT activated,running,last_run FROM planner WHERE id=1").fetchone()
-                    if current == (state["activated_at"],1,now):
+                    if current == (state["activated_at"],1,now) and c.execute("SELECT data FROM authorized_catalog WHERE id=1").fetchone() == row:
                         c.execute("INSERT OR REPLACE INTO planner_report VALUES (1,?)",(json.dumps(report),))
                         c.execute("INSERT INTO planner_log(ts,message,count,bytes) VALUES (?,?,?,?)",(int(time.time()),message,report["count"],report["bytes"]))
                         c.execute("DELETE FROM planner_log WHERE id NOT IN (SELECT id FROM planner_log ORDER BY id DESC LIMIT 200)")
@@ -719,3 +731,29 @@ async def check_known_metadata(data: MetadataCheck, request: Request):
         raise HTTPException(502,"Torznab HTTP "+str(e.response.status_code))
     except Exception as e:
         raise HTTPException(502,"Torznab : "+type(e).__name__)
+
+async def refresh_authorized_entries(entries):
+    """Bounded refresh of the locally authorized catalog; no discovery or transfer."""
+    key = connection("C411_API_KEY")
+    if not key:
+        raise ValueError("Missing API key")
+    # Keep requests bounded regardless of catalog size; rotate the checked slice.
+    known = [x for x in entries if x.authorized and x.title.strip()]
+    if not known:
+        return {},0
+    interval = max(15,get_settings().interval_minutes)*60
+    offset = (int(time.time())//interval*5)%len(known)
+    batch = (known+known)[offset:offset+min(5,len(known))]
+    matches = {}
+    async with httpx.AsyncClient(timeout=15,follow_redirects=False) as client:
+        for entry in batch:
+            async with client.stream("GET","https://c411.org/api",
+                params={"t":"search","q":entry.title[:200],"limit":10,"apikey":key}) as response:
+                response.raise_for_status()
+                payload = bytearray()
+                async for chunk in response.aiter_bytes():
+                    payload.extend(chunk)
+                    if len(payload)>2000000:
+                        raise ValueError("Response too large")
+            matches.update(authorized_torznab_matches(bytes(payload),[entry]))
+    return matches,len(batch)
