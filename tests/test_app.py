@@ -70,6 +70,18 @@ class AppTests(unittest.TestCase):
         self.assertEqual(filter_catalog([a,b],"both",150),[a,b])
         self.assertEqual(filter_catalog([a,b],"both",None),[])
 
+    def test_torznab_metadata_summary(self):
+        from app.main import summarize_torznab_metadata
+        payload = b'<rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel><item><title>Example</title><link>https://example.invalid/secret</link><size>3500000000</size><pubDate>Tue, 01 Dec 2026 14:00:00 GMT</pubDate><torznab:attr name="infohash" value="1111111111111111111111111111111111111111"/><torznab:attr name="category" value="2000"/><torznab:attr name="downloadvolumefactor" value="0"/><torznab:attr name="license" value="CC0"/></item></channel></rss>'
+        result = summarize_torznab_metadata(payload)
+        self.assertEqual(result["sample_count"],1)
+        self.assertEqual(result["coverage"],dict(size=1,publication=1,infohash=1,category=1,freeleech=1,license=1))
+        self.assertEqual(result["authorized_count"],0)
+        self.assertNotIn("https://example.invalid/secret",str(result))
+        self.assertNotIn("Example",str(result))
+        with self.assertRaises(ValueError):
+            summarize_torznab_metadata(b'<!DOCTYPE rss><rss/>')
+
     def test_history(self):
         r = self.client.get("/api/history", auth=self.auth)
         self.assertEqual(r.status_code, 200)
