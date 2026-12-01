@@ -1,17 +1,43 @@
-# Zenarr alpha installation
+# Installation de Zenarr — version alpha
 
-Created by LeoLeandro · Built with Nova (ChatGPT)
+Created by LeoLeandro and Nova
 
-Read-only alpha: profile statistics, qBittorrent statistics and manual manifest simulation. No automatic torrent discovery or downloads.
+Zenarr fonctionne actuellement en lecture seule : statistiques du profil C411, statistiques qBittorrent, test des capacités Torznab et simulation sur manifeste autorisé. Aucun téléchargement automatique.
 
-Clone the repository, copy .env.example to .env and set a unique long ZENARR_PASSWORD. Leave connection variables blank if configuring them through the browser.
+## 1. Configuration
 
-Run docker compose up -d --build.
+Clonez le dépôt, copiez `.env.example` vers `.env` et définissez un mot de passe long et unique dans `ZENARR_PASSWORD`. Les identifiants des connexions peuvent être renseignés dans le fichier ou depuis le navigateur.
 
-Default port 8095 is bound to localhost. From a workstation use an SSH tunnel: ssh -L 8095:127.0.0.1:8095 USER@NAS_IP and open http://localhost:8095. Alternatively use a trusted HTTPS reverse proxy. Do not expose HTTP Basic authentication directly to the internet.
+## 2. Démarrage
 
-Sign in as admin with ZENARR_PASSWORD. Open Connexions, enter a fresh C411 key and the qBittorrent URL, username and password. Save, then test each connection. The C411 test checks profile access only. The dashboard polls the profile every minute. Use a reachable LAN address or shared Docker network for qBittorrent.
+```sh
+docker compose up -d --build
+```
 
-Secrets are stored in /config/connections.json with mode 0600, not encrypted at rest. Protect the volume and backups. Never commit secrets; revoke previously exposed keys.
+Le port 8095 est lié à localhost par défaut. Depuis un poste de travail, utilisez un tunnel SSH :
 
-The installation wizard, logo asset, Torznab discovery and automated downloads remain unimplemented. GitHub Actions publication and live API connectivity have not been verified. Local build is the fallback.
+```sh
+ssh -L 8095:127.0.0.1:8095 USER@NAS_IP
+```
+
+Ouvrez ensuite http://localhost:8095. Vous pouvez également utiliser un proxy inverse HTTPS de confiance. N’exposez pas directement l’authentification HTTP Basic sur Internet.
+
+## 3. Connexions API
+
+Connectez-vous avec l’identifiant `admin` et le mot de passe `ZENARR_PASSWORD`. Dans l’onglet **Connexions**, renseignez une clé API C411 valide ainsi que l’URL, le nom d’utilisateur et le mot de passe qBittorrent. Enregistrez puis testez chaque connexion.
+
+Le test C411 vérifie l’accès au profil. Le tableau de bord interroge le profil toutes les minutes. Pour qBittorrent, utilisez une adresse LAN accessible ou un réseau Docker partagé. L’onglet Discovery permet de tester les capacités Torznab.
+
+## 4. Paramètres et simulation
+
+Dans **Paramètres**, choisissez les catégories Torznab à inclure dans les manifestes autorisés et enregistrez vos choix. Les anciens manifestes natifs utilisent leurs filtres existants.
+
+Dans **Simulation**, le bouton de récupération des données qBittorrent permet de préremplir l’inventaire et les données de capacité. Vérifiez le chemin de stockage et les données avant toute simulation. Aucun téléchargement réel n’est lancé.
+
+## 5. Sécurité et dépannage
+
+Les secrets sont enregistrés dans `/config/connections.json` avec les permissions 0600. Ils ne sont pas chiffrés au repos. Protégez le volume et les sauvegardes. Ne publiez jamais de secrets et révoquez les clés précédemment exposées.
+
+En cas d’erreur C411, consultez la section [Problèmes connus](../README.md#problèmes-connus).
+
+La découverte automatique et les téléchargements automatiques ne sont pas implémentés. Vérifiez les résultats de GitHub Actions avant d’utiliser une nouvelle image publiée. La compilation locale reste possible.
