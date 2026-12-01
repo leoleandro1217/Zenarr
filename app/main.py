@@ -1,4 +1,8 @@
-import os, sqlite3, asyncio, time, secrets
+import os, sqlite3, asyncio, time, secrets, json
+from urllib.parse import urlsplit
+from fastapi import Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from contextlib import asynccontextmanager
 from pathlib import Path
 import httpx
@@ -35,7 +39,7 @@ status = {"profile": None, "error": None}
 
 async def poll():
     while True:
-        key = os.getenv("C411_API_KEY")
+        key = connection("C411_API_KEY")
         if key:
             try:
                 async with httpx.AsyncClient(timeout=15) as client:
@@ -97,12 +101,12 @@ def set_settings(s: Settings):
 
 @app.get("/api/qbittorrent", dependencies=[Depends(auth)])
 async def qb():
-    url = os.getenv("QB_URL","").rstrip("/")
+    url = connection("QB_URL").rstrip("/")
     if not url:
         raise HTTPException(503,"QB_URL not configured")
     try:
         async with httpx.AsyncClient(base_url=url, timeout=15) as c:
-            r = await c.post("/api/v2/auth/login",data={"username":os.getenv("QB_USERNAME",""),"password":os.getenv("QB_PASSWORD","")})
+            r = await c.post("/api/v2/auth/login",data={"username":connection("QB_USERNAME"),"password":connection("QB_PASSWORD")})
             r.raise_for_status()
             if r.text.strip() != "Ok.": raise ValueError()
             r = await c.get("/api/v2/torrents/info",params={"category":get_settings().category})
@@ -143,3 +147,77 @@ def simulate(request: Simulation):
             "bytes": sum(c.size for c in chosen),
             "selected": [c.infohash for c in chosen],
             "note": "User-supplied manifest and capacity; no live downloads."}
+
+# Connection secrets are local only, protected by filesystem permissions.
+CONNECTION_FILE = ROOT / "connections.json"
+KEYS = ("C411_API_KEY", "QB_URL", "QB_USERNAME", "QB_PASSWORD")
+
+def connection_values():
+    saved = json.loads(CONNECTION_FILE.read_text()) if CONNECTION_FILE.exists() else {}
+    return {k: saved.get(k, os.getenv(k, "")) for k in KEYS}
+
+def connection(key):
+    return connection_values()[key]
+
+def public_connections():
+    v = connection_values()
+    return {"c411_configured": bool(v["C411_API_KEY"]), "qb_url": v["QB_URL"],
+            "qb_username": v["QB_USERNAME"], "qb_password_configured": bool(v["QB_PASSWORD"])}
+
+class ConnectionSettings(BaseModel):
+    c411_api_key: str | None = Field(None, max_length=2048)
+    qb_url: str | None = Field(None, max_length=2048)
+    qb_username: str | None = Field(None, max_length=256)
+    qb_password: str | None = Field(None, max_length=2048)
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request, exc):
+    return JSONResponse(status_code=422, content={"detail":"Invalid request fields"})
+
+@app.get("/api/connections", dependencies=[Depends(auth)])
+def connections():
+    return public_connections()
+
+@app.put("/api/connections", dependencies=[Depends(auth)])
+def save_connections(s: ConnectionSettings, request: Request):
+    if request.headers.get("sec-fetch-site") == "cross-site":
+        raise HTTPException(403,"Cross-site request rejected")
+    v = connection_values()
+    for field in ("c411_api_key","qb_url","qb_username","qb_password"):
+        value = getattr(s,field)
+        if value is not None:
+            v[field.upper()] = value
+    try:
+        u = urlsplit(v["QB_URL"])
+        if v["QB_URL"] and (u.scheme not in ("http","https") or not u.hostname or u.username or u.password or u.query or u.fragment or u.path not in ("","/")):
+            raise ValueError()
+        if v["C411_API_KEY"] and not all(33 <= ord(c) <= 126 for c in v["C411_API_KEY"]):
+            raise ValueError()
+    except ValueError:
+        raise HTTPException(400,"Invalid connection settings")
+    tmp = ROOT / ("connections-" + secrets.token_hex(8))
+    try:
+        fd = os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+        with os.fdopen(fd,"w") as f:
+            json.dump(v,f)
+        os.replace(tmp,CONNECTION_FILE)
+    finally:
+        tmp.unlink(missing_ok=True)
+    status.update(profile=None,error="Waiting for next profile refresh")
+    return public_connections()
+
+@app.post("/api/connections/test-c411", dependencies=[Depends(auth)])
+async def test_c411():
+    key = connection("C411_API_KEY")
+    if not key:
+        raise HTTPException(400,"API key missing")
+    try:
+        async with httpx.AsyncClient(timeout=15) as c:
+            r = await c.get("https://c411.org/api/user/profile",headers={"Authorization":"Bearer "+key})
+            r.raise_for_status()
+            p = r.json()
+            return {"ok":True,"level":p["level"]["level"]}
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(502,"C411 HTTP "+str(e.response.status_code))
+    except Exception:
+        raise HTTPException(502,"C411 connection failed")
