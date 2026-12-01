@@ -34,6 +34,7 @@ class Settings(BaseModel):
     interval_minutes: int = Field(15, ge=15)
     freeleech: str = Field("prefer", pattern="^(ignore|prefer|only)$")
     category: str = "Divers"
+    torznab_categories: list[int] = Field(default_factory=lambda: [1000,2000,3000,4000,4050,7000,8010], max_length=1000)
     dry_run: bool = True
 
 def diagnostic(service, stage, error):
@@ -100,7 +101,7 @@ async def lifespan(app):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
-app = FastAPI(title="Zenarr", version="0.1.1-alpha", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Zenarr", version="0.1.2-alpha", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 @app.get("/", dependencies=[Depends(auth)])
 def home():
@@ -164,6 +165,7 @@ class ManifestEntry(BaseModel):
     category: int
     authorized: bool = False
     freeleech: bool = False
+    category_scheme: str = Field("native", pattern="^(native|torznab)$")
 
 class Simulation(BaseModel):
     candidates: list[ManifestEntry] = Field(max_length=1000)
@@ -280,7 +282,7 @@ async def test_torznab():
             raise ValueError()
         return {"ok":True,"search_modes":[{"name":x.tag,"available":x.get("available"),"supportedParams":x.get("supportedParams")} for x in root.findall("./searching/*")],
                 "limits":root.find("limits").attrib if root.find("limits") is not None else {},
-                "categories":[{"id":x.get("id"),"name":x.get("name")} for x in root.findall("./categories/category")]}
+                "categories":[{"id":x.get("id"),"name":x.get("name")} for x in root.findall("./categories//category") + root.findall("./categories//subcat")]}
     except httpx.HTTPStatusError as e:
         raise HTTPException(502,"Torznab HTTP "+str(e.response.status_code))
     except Exception:
