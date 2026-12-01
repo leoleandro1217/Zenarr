@@ -1,21 +1,35 @@
 # Zenarr
 
-Self-hosted ZEN statistics and authorized-content seed management dashboard for qBittorrent.
+Created by LeoLeandro · Built with Nova (ChatGPT)
 
-## Planned architecture
+Self-hosted C411 account statistics and authorized-content seed management dashboard for qBittorrent.
 
-Python/FastAPI, React/TypeScript, SQLite, Docker Compose, GHCR (amd64/arm64). Web port 8095.
+## Alpha quick start
 
-## Requirements
+Clone this repository on the NAS, copy .env.example to .env, set a unique admin password, a fresh C411 profile API key and qBittorrent credentials. Set QB_URL to a reachable NAS LAN address or shared Docker network address.
 
-- C411 profile API read-only statistics, historical totalEarned and balance; poll every 60 seconds, persist every 5 minutes.
-- qBittorrent category Divers; never delete existing torrents.
-- Explicit allowlist of authorized content; reject unknown authorization. Exclude XXX and Nulled by default.
-- Configurable size 3–4 decimal GB, storage quota 10 TB, free space reserve 2 TB, concurrent downloads 10, interval 15 minutes. No seeder/leecher threshold. Distinct infohashes only.
-- Freeleech modes: ignore, prefer (default), only. Never spend free download tokens.
-- Dry run enabled by default; pause new additions without interrupting seeding.
-- No credentials in Git; local secrets only. Rotate any previously exposed key.
+```sh
+cp .env.example .env
+# Edit .env locally before starting
+docker compose up -d --build
+docker compose logs -f zenarr
+```
 
-## Status
+The default port is 8095, bound to localhost for security. Access via an SSH tunnel or an authenticated HTTPS reverse proxy. Sign in as admin with ZENARR_PASSWORD. Do not expose this service directly to the internet.
 
-Project specification only. C411 Torznab response schema, pagination, individual freeleech metadata and authorization evidence remain to be verified before enabling integration. No live downloads have been tested.
+## Alpha acceptance checklist
+
+- Dashboard shows account balance and level when C411 is configured.
+- qBittorrent shows declared volume and completed torrents in Divers.
+- Settings survive container restart.
+- History accumulates every five minutes; 24-hour earnings need at least 24 hours of samples.
+- Simulation accepts a JSON manifest of explicitly authorized content with user-supplied capacity and existing hashes. It does not initiate downloads.
+- Default size 3–4 decimal GB, quota 10 TB, reserve 2 TB, concurrency 10, interval 15 minutes; XXX and Nulled excluded; no seed/leecher threshold; distinct hashes only; freeleech ignore/prefer/only.
+
+## Current limitations
+
+Read-only alpha. Torznab discovery, live disk capacity, automated additions, browser-based credentials and official image logo are not implemented. Settings related to scheduling and downloads are simulation parameters only. C411 gains are account-wide. No live integration test performed.
+
+GitHub Actions is configured to run unit tests and publish AMD64/ARM64 images to GHCR after passing tests. Build publication must be verified before relying on image tags. Local build is the fallback.
+
+See docs/installation.md for details. Never commit credentials; revoke any previously exposed key.
