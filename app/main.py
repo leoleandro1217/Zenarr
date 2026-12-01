@@ -312,31 +312,57 @@ async def storage():
     except Exception as e:
         raise HTTPException(502,diagnostic("qBittorrent","storage",e))
 
+async def probe_address(host, family):
+    result = {"dns":False,"tcp_443":False,"https":False}
+    loop = asyncio.get_running_loop()
+    try:
+        records = await asyncio.wait_for(loop.getaddrinfo(host,443,family=family,type=socket.SOCK_STREAM),5)
+        addresses = list(dict.fromkeys(r[4][0] for r in records))
+        result["dns"] = True
+        result["addresses"] = addresses
+    except Exception as e:
+        result["error"] = {"stage":"DNS","type":type(e).__name__,"errno":getattr(e,"errno",None),"message":str(e)}
+        return result
+    attempts = []
+    for address in addresses[:4]:
+        writer = None
+        entry = {"address":address,"tcp_443":False,"https":False}
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(address,443,family=family),4)
+            entry["tcp_443"] = True
+            result["tcp_443"] = True
+            await asyncio.wait_for(writer.start_tls(ssl.create_default_context(),server_hostname=host),5)
+            entry["https"] = True
+            result["https"] = True
+            writer.write(("HEAD / HTTP/1.1\r\nHost: "+host+"\r\nConnection: close\r\n\r\n").encode("ascii"))
+            await asyncio.wait_for(writer.drain(),3)
+            line = await asyncio.wait_for(reader.readline(),5)
+            parts = line.decode("ascii",errors="replace").split()
+            if len(parts)>=2 and parts[0].startswith("HTTP/") and parts[1].isdigit():
+                entry["http_status"] = int(parts[1])
+                result["http_status"] = int(parts[1])
+        except Exception as e:
+            entry["error"] = {"stage":"HTTPS" if entry["tcp_443"] else "TCP","type":type(e).__name__,"errno":getattr(e,"errno",None),"message":str(e)}
+        finally:
+            if writer:
+                writer.close()
+                try:
+                    await asyncio.wait_for(writer.wait_closed(),1)
+                except Exception:
+                    pass
+        attempts.append(entry)
+        if entry.get("http_status"):
+            break
+    result["attempts"] = attempts
+    return result
+
 @app.post("/api/connections/test-network", dependencies=[Depends(auth)])
 async def network_probe():
-    host = "c411.org"
-    result = {"host":host,"dns":False,"tcp_443":False,"https":False}
-    try:
-        addresses = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(host,443,type=socket.SOCK_STREAM),8)
-        result["dns"] = True
-        result["ipv4"] = any(a[0]==socket.AF_INET for a in addresses)
-        result["ipv6"] = any(a[0]==socket.AF_INET6 for a in addresses)
-    except Exception as e:
-        result["error"] = "DNS: "+type(e).__name__
-        return result
-    try:
-        _, writer = await asyncio.wait_for(asyncio.open_connection(host,443),8)
-        writer.close()
-        await writer.wait_closed()
-        result["tcp_443"] = True
-    except Exception as e:
-        result["error"] = "TCP: "+type(e).__name__
-        return result
-    try:
-        async with httpx.AsyncClient(timeout=10,trust_env=False,follow_redirects=False) as c:
-            r = await c.get("https://c411.org/api/user/profile")
-        result["https"] = True
-        result["http_status"] = r.status_code
-    except Exception as e:
-        result["error"] = diagnostic("C411","HTTPS without credentials",e)
-    return result
+    probes = [("c411_ipv4","c411.org",socket.AF_INET),("c411_ipv6","c411.org",socket.AF_INET6),("google_ipv4","www.google.com",socket.AF_INET),("google_ipv6","www.google.com",socket.AF_INET6)]
+    async def bounded(host,family):
+        try:
+            return await asyncio.wait_for(probe_address(host,family),22)
+        except TimeoutError:
+            return {"error":{"stage":"probe","type":"TimeoutError","message":"Diagnostic exceeded 22 seconds"}}
+    results = await asyncio.gather(*(bounded(host,family) for _,host,family in probes))
+    return dict(zip((name for name,_,_ in probes),results))
