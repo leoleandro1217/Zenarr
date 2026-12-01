@@ -245,3 +245,30 @@ async def test_torznab():
         raise HTTPException(502,"Torznab HTTP "+str(e.response.status_code))
     except Exception:
         raise HTTPException(502,"Torznab capabilities unavailable; endpoint or authentication may differ")
+
+@app.get("/api/storage", dependencies=[Depends(auth)])
+async def storage():
+    """Read-only storage diagnostic. Default save path free space is not necessarily category free space."""
+    v = connection_values()
+    url = v["QB_URL"].rstrip("/")
+    if not url:
+        raise HTTPException(503,"QB_URL not configured")
+    try:
+        async with httpx.AsyncClient(base_url=url, timeout=15, follow_redirects=False) as c:
+            r = await c.post("/api/v2/auth/login",data={"username":v["QB_USERNAME"],"password":v["QB_PASSWORD"]})
+            r.raise_for_status()
+            if r.text.strip() != "Ok.":
+                raise ValueError()
+            r = await c.get("/api/v2/sync/maindata",params={"rid":0})
+            r.raise_for_status()
+            data = r.json()
+            state = data.get("server_state",{})
+            free = state.get("free_space_on_disk")
+            if not isinstance(free,int) or free<0:
+                free = None
+            return {"default_path_free_bytes":free,
+                    "category_free_bytes":None,
+                    "scope":"qBittorrent default save path",
+                    "note":"Category storage may be on another filesystem; not a verified quota input."}
+    except Exception:
+        raise HTTPException(502,"qBittorrent storage diagnostic failed")
