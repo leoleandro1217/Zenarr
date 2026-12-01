@@ -1,6 +1,6 @@
 # Zenarr
 
-Created by LeoLeandro · Built with Nova (ChatGPT)
+Created by LeoLeandro and Nova
 
 Self-hosted C411 account statistics and authorized-content seed management dashboard for qBittorrent.
 
@@ -33,3 +33,22 @@ Read-only alpha. Torznab discovery, live disk capacity, automated additions, bro
 GitHub Actions is configured to run unit tests and publish AMD64/ARM64 images to GHCR after passing tests. Build publication must be verified before relying on image tags. Local build is the fallback.
 
 See docs/installation.md for details. Never commit credentials; revoke any previously exposed key.
+
+## Known issues
+
+### C411 connection failure — DNS resolution on Freebox / UGREEN UGOS
+
+If Zenarr reports a C411 connection error while qBittorrent and other Internet services work, check DNS resolution on the NAS:
+
+```sh
+nslookup c411.org
+cat /etc/resolv.conf
+```
+
+On the tested Freebox and UGREEN UGOS installation, the router's own DNS address (192.168.1.254 by default on that network) was included in the original network configuration. Queries for C411 through that resolver returned loopback addresses (127.0.0.1 and ::1), causing TCP port 443 connection failures before API authentication.
+
+A browser on another device may behave differently because it uses a different resolver or DNS cache.
+
+Check the router and UGOS DNS settings, including DHCP-provided and manually configured DNS servers, and determine whether the loopback response is caused by an intentional filtering policy or a configuration error. Remove obsolete or unintended DNS entries using the official administration interface where appropriate and permitted. In the reported installation, renewing the DHCP lease alone did not refresh all UGOS resolver settings; a clean NAS restart was needed to apply the updated network configuration.
+
+After any authorized network configuration changes, check DNS resolution again and retest the C411 connection in Zenarr. Do not edit the automatically generated /etc/resolv.conf directly. This observation is specific to the tested installation; it does not establish that every Freebox or UGOS system behaves identically.
