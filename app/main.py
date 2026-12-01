@@ -111,7 +111,7 @@ async def lifespan(app):
         planner_task.cancel()
         await asyncio.gather(task, planner_task, return_exceptions=True)
 
-app = FastAPI(title="Zenarr", version="0.1.7-alpha", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Zenarr", version="0.1.7.1-alpha", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 @app.get("/", dependencies=[Depends(auth)])
 def home():
@@ -430,6 +430,46 @@ def import_catalog(data: CatalogImport, request: Request):
     log_plan("Catalogue autorisé importé",len(data.candidates))
     return planner_state()
 
+@app.post("/api/planner/verify-authorized-metadata", dependencies=[Depends(auth)])
+async def verify_authorized_metadata(request: Request):
+    if request.headers.get("sec-fetch-site")=="cross-site":
+        raise HTTPException(403,"Requête intersite refusée")
+    key = connection("C411_API_KEY")
+    if not key:
+        raise HTTPException(400,"Clé API manquante")
+    with db() as c:
+        row = c.execute("SELECT data FROM authorized_catalog WHERE id=1").fetchone()
+    entries = [CatalogEntry.model_validate(x) for x in json.loads(row[0])] if row else []
+    if not entries:
+        return {"matched":0,"catalog_count":0,"message":"Catalogue autorisé vide"}
+    try:
+        async with httpx.AsyncClient(timeout=15,follow_redirects=False) as c:
+            async with c.stream("GET","https://c411.org/api",
+                params={"t":"search","q":"Creative Commons","limit":10,"apikey":key}) as response:
+                response.raise_for_status()
+                payload = bytearray()
+                async for chunk in response.aiter_bytes():
+                    payload.extend(chunk)
+                    if len(payload)>2000000:
+                        raise ValueError("Response too large")
+        matches = authorized_torznab_matches(bytes(payload),entries)
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(502,"Torznab HTTP "+str(e.response.status_code))
+    except Exception as e:
+        raise HTTPException(502,"Torznab : "+type(e).__name__)
+    with db() as c:
+        current = c.execute("SELECT data FROM authorized_catalog WHERE id=1").fetchone()
+        if current != row:
+            raise HTTPException(409,"Catalogue modifié pendant la vérification")
+        if matches:
+            updated = [matches.get(x.infohash.lower(),x) for x in entries]
+            c.execute("UPDATE authorized_catalog SET data=? WHERE id=1",
+                (json.dumps([x.model_dump() for x in updated]),))
+            c.execute("UPDATE planner SET last_run=NULL WHERE id=1")
+    log_plan("Métadonnées C411 vérifiées sur catalogue autorisé",len(matches))
+    return {"matched":len(matches),"catalog_count":len(entries),
+            "message":"Catalogue autorisé uniquement ; aucun ajout ni téléchargement"}
+
 @app.post("/api/planner/{action}", dependencies=[Depends(auth)])
 def planner_action(action: str, request: Request):
     if request.headers.get("sec-fetch-site") == "cross-site":
@@ -611,42 +651,3 @@ def authorized_torznab_matches(payload, entries):
             continue
     return matched
 
-@app.post("/api/planner/verify-authorized-metadata", dependencies=[Depends(auth)])
-async def verify_authorized_metadata(request: Request):
-    if request.headers.get("sec-fetch-site")=="cross-site":
-        raise HTTPException(403,"Requête intersite refusée")
-    key = connection("C411_API_KEY")
-    if not key:
-        raise HTTPException(400,"Clé API manquante")
-    with db() as c:
-        row = c.execute("SELECT data FROM authorized_catalog WHERE id=1").fetchone()
-    entries = [CatalogEntry.model_validate(x) for x in json.loads(row[0])] if row else []
-    if not entries:
-        return {"matched":0,"catalog_count":0,"message":"Catalogue autorisé vide"}
-    try:
-        async with httpx.AsyncClient(timeout=15,follow_redirects=False) as c:
-            async with c.stream("GET","https://c411.org/api",
-                params={"t":"search","q":"Creative Commons","limit":10,"apikey":key}) as response:
-                response.raise_for_status()
-                payload = bytearray()
-                async for chunk in response.aiter_bytes():
-                    payload.extend(chunk)
-                    if len(payload)>2000000:
-                        raise ValueError("Response too large")
-        matches = authorized_torznab_matches(bytes(payload),entries)
-    except httpx.HTTPStatusError as e:
-        raise HTTPException(502,"Torznab HTTP "+str(e.response.status_code))
-    except Exception as e:
-        raise HTTPException(502,"Torznab : "+type(e).__name__)
-    with db() as c:
-        current = c.execute("SELECT data FROM authorized_catalog WHERE id=1").fetchone()
-        if current != row:
-            raise HTTPException(409,"Catalogue modifié pendant la vérification")
-        if matches:
-            updated = [matches.get(x.infohash.lower(),x) for x in entries]
-            c.execute("UPDATE authorized_catalog SET data=? WHERE id=1",
-                (json.dumps([x.model_dump() for x in updated]),))
-            c.execute("UPDATE planner SET last_run=NULL WHERE id=1")
-    log_plan("Métadonnées C411 vérifiées sur catalogue autorisé",len(matches))
-    return {"matched":len(matches),"catalog_count":len(entries),
-            "message":"Catalogue autorisé uniquement ; aucun ajout ni téléchargement"}
