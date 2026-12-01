@@ -1,5 +1,6 @@
 import os, sqlite3, asyncio, time, secrets, json
 from urllib.parse import urlsplit
+import socket, ssl
 from fastapi import Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -35,6 +36,35 @@ class Settings(BaseModel):
     category: str = "Divers"
     dry_run: bool = True
 
+def diagnostic(service, stage, error):
+    if isinstance(error, httpx.HTTPStatusError):
+        code = error.response.status_code
+        hints = {401:"authentication rejected",403:"access forbidden (check permissions or WebUI host/origin restrictions)",404:"API endpoint not found",429:"rate limit reached"}
+        reason = "HTTP " + str(code) + " - " + hints.get(code,"unexpected HTTP response")
+    elif isinstance(error, httpx.TimeoutException):
+        reason = "timeout - check Docker network and firewall"
+    elif isinstance(error, httpx.ConnectError):
+        causes = []
+        current = error
+        while current is not None and len(causes)<8:
+            causes.append(current)
+            current = current.__cause__
+        if any(isinstance(x, ssl.SSLError) for x in causes):
+            reason = "TLS certificate or handshake error"
+        elif any(isinstance(x, socket.gaierror) for x in causes):
+            reason = "DNS resolution failed"
+        else:
+            reason = "connection failed - check DNS, routing, port and firewall"
+    elif isinstance(error, json.JSONDecodeError):
+        reason = "response is not valid JSON (HTML or proxy response possible)"
+    elif isinstance(error, (KeyError, TypeError)):
+        reason = "unexpected API response structure"
+    elif isinstance(error, httpx.RequestError):
+        reason = "HTTP transport failure (" + type(error).__name__ + ")"
+    else:
+        reason = "unexpected response (" + type(error).__name__ + ")"
+    return service + " / " + stage + ": " + reason
+
 status = {"profile": None, "error": None}
 
 async def poll():
@@ -52,8 +82,8 @@ async def poll():
                     c.execute("INSERT OR REPLACE INTO history VALUES (?,?,?,?)", (int(time.time())//300*300,z["balance"],z["totalEarned"],z["totalSpent"]))
             except httpx.HTTPStatusError as e:
                 status.update(profile=None,error="C411 HTTP "+str(e.response.status_code))
-            except Exception:
-                status.update(profile=None,error="Profile unavailable")
+            except Exception as e:
+                status.update(profile=None,error=diagnostic("C411","profile",e))
         else:
             status.update(profile=None,error="C411_API_KEY not configured")
         await asyncio.sleep(60)
@@ -105,16 +135,18 @@ async def qb():
     if not url:
         raise HTTPException(503,"QB_URL not configured")
     try:
-        async with httpx.AsyncClient(base_url=url, timeout=15) as c:
+        async with httpx.AsyncClient(base_url=url, timeout=15, headers={"Origin":url,"Referer":url+"/"}, trust_env=False) as c:
             r = await c.post("/api/v2/auth/login",data={"username":connection("QB_USERNAME"),"password":connection("QB_PASSWORD")})
             r.raise_for_status()
-            if r.text.strip() != "Ok.": raise ValueError()
+            if r.text.strip() != "Ok.": raise HTTPException(502,"qBittorrent / login: credentials rejected or unexpected login response")
             r = await c.get("/api/v2/torrents/info",params={"category":get_settings().category})
             r.raise_for_status()
             rows = r.json()
             return {"count":len(rows),"bytes":sum(int(x.get("size",0)) for x in rows),"seeding":sum(x.get("progress")==1 for x in rows)}
-    except Exception:
-        raise HTTPException(502,"qBittorrent connection failed")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(502,diagnostic("qBittorrent","login or torrents/info",e))
 
 from app.selection import Candidate, select
 
@@ -219,8 +251,8 @@ async def test_c411():
             return {"ok":True,"level":p["level"]["level"]}
     except httpx.HTTPStatusError as e:
         raise HTTPException(502,"C411 HTTP "+str(e.response.status_code))
-    except Exception:
-        raise HTTPException(502,"C411 connection failed")
+    except Exception as e:
+        raise HTTPException(502,diagnostic("C411","profile",e))
 
 # Read-only Torznab capability probe. No search or download links are exposed.
 @app.post("/api/connections/test-torznab", dependencies=[Depends(auth)])
@@ -254,7 +286,7 @@ async def storage():
     if not url:
         raise HTTPException(503,"QB_URL not configured")
     try:
-        async with httpx.AsyncClient(base_url=url, timeout=15, follow_redirects=False) as c:
+        async with httpx.AsyncClient(base_url=url, timeout=15, follow_redirects=False, headers={"Origin":url,"Referer":url+"/"}, trust_env=False) as c:
             r = await c.post("/api/v2/auth/login",data={"username":v["QB_USERNAME"],"password":v["QB_PASSWORD"]})
             r.raise_for_status()
             if r.text.strip() != "Ok.":
@@ -270,5 +302,5 @@ async def storage():
                     "category_free_bytes":None,
                     "scope":"qBittorrent default save path",
                     "note":"Category storage may be on another filesystem; not a verified quota input."}
-    except Exception:
-        raise HTTPException(502,"qBittorrent storage diagnostic failed")
+    except Exception as e:
+        raise HTTPException(502,diagnostic("qBittorrent","storage",e))
