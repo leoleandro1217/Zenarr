@@ -36,6 +36,7 @@ class Settings(BaseModel):
     category: str = "Divers"
     destination_mode: str = Field("custom", pattern="^(default|custom)$")
     torznab_categories: list[int] = Field(default_factory=lambda: [1000,2000,3000,4000,4050,7000,8010], max_length=1000)
+    discovery_mode: str = Field("new", pattern="^(new|catalog|both)$")
     dry_run: bool = True
 
 def diagnostic(service, stage, error):
@@ -95,14 +96,21 @@ async def lifespan(app):
     with db() as c:
         c.execute("CREATE TABLE IF NOT EXISTS history (ts INTEGER PRIMARY KEY, balance INTEGER, earned INTEGER, spent INTEGER)")
         c.execute("CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, data TEXT)")
+    with db() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS planner (id INTEGER PRIMARY KEY, activated INTEGER, running INTEGER, last_run INTEGER)")
+        c.execute("INSERT OR IGNORE INTO planner VALUES (1,NULL,0,NULL)")
+        c.execute("CREATE TABLE IF NOT EXISTS planner_log (id INTEGER PRIMARY KEY, ts INTEGER, message TEXT, count INTEGER, bytes INTEGER)")
+        c.execute("CREATE TABLE IF NOT EXISTS authorized_catalog (id INTEGER PRIMARY KEY, data TEXT)")
     task = asyncio.create_task(poll())
+    planner_task = asyncio.create_task(planner_loop())
     try:
         yield
     finally:
         task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        planner_task.cancel()
+        await asyncio.gather(task, planner_task, return_exceptions=True)
 
-app = FastAPI(title="Zenarr", version="0.1.3-alpha", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Zenarr", version="0.1.4-alpha", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 @app.get("/", dependencies=[Depends(auth)])
 def home():
@@ -380,3 +388,93 @@ async def simulation_context():
         raise
     except Exception as e:
         raise HTTPException(502,diagnostic("qBittorrent","simulation context",e))
+
+class CatalogEntry(ManifestEntry):
+    published_at: int = Field(gt=0)
+    title: str = Field(default="", max_length=300)
+
+class CatalogImport(BaseModel):
+    candidates: list[CatalogEntry] = Field(max_length=1000)
+
+def planner_state():
+    with db() as c:
+        activated, running, last_run = c.execute("SELECT activated,running,last_run FROM planner WHERE id=1").fetchone()
+        row = c.execute("SELECT data FROM authorized_catalog WHERE id=1").fetchone()
+        logs = c.execute("SELECT ts,message,count,bytes FROM planner_log ORDER BY id DESC LIMIT 50").fetchall()
+    return {"activated_at":activated,"running":bool(running),"last_run":last_run,
+            "catalog_count":len(json.loads(row[0])) if row else 0,
+            "logs":[dict(zip(("ts","message","count","bytes"),x)) for x in logs]}
+
+def log_plan(message, count=0, size=0):
+    with db() as c:
+        c.execute("INSERT INTO planner_log(ts,message,count,bytes) VALUES (?,?,?,?)",(int(time.time()),message,count,size))
+        c.execute("DELETE FROM planner_log WHERE id NOT IN (SELECT id FROM planner_log ORDER BY id DESC LIMIT 200)")
+
+@app.get("/api/planner", dependencies=[Depends(auth)])
+def planner_status():
+    return planner_state()
+
+@app.put("/api/planner/catalog", dependencies=[Depends(auth)])
+def import_catalog(data: CatalogImport, request: Request):
+    if request.headers.get("sec-fetch-site") == "cross-site":
+        raise HTTPException(403,"Requête intersite refusée")
+    if any(not x.authorized for x in data.candidates):
+        raise HTTPException(400,"Chaque contenu doit être explicitement autorisé")
+    with db() as c:
+        c.execute("INSERT OR REPLACE INTO authorized_catalog VALUES (1,?)",(json.dumps([x.model_dump() for x in data.candidates]),))
+        c.execute("UPDATE planner SET last_run=NULL WHERE id=1")
+    log_plan("Catalogue autorisé importé",len(data.candidates))
+    return planner_state()
+
+@app.post("/api/planner/{action}", dependencies=[Depends(auth)])
+def planner_action(action: str, request: Request):
+    if request.headers.get("sec-fetch-site") == "cross-site":
+        raise HTTPException(403,"Requête intersite refusée")
+    with db() as c:
+        if action == "start":
+            c.execute("UPDATE planner SET activated=COALESCE(activated,?),running=1,last_run=NULL WHERE id=1",(int(time.time()),))
+        elif action == "pause":
+            c.execute("UPDATE planner SET running=0 WHERE id=1")
+        elif action == "reset":
+            c.execute("UPDATE planner SET activated=NULL,running=0,last_run=NULL WHERE id=1")
+        else:
+            raise HTTPException(400,"Action inconnue")
+    log_plan({"start":"Prévisualisation activée","pause":"Prévisualisation en pause","reset":"Activation réinitialisée"}[action])
+    return planner_state()
+
+def filter_catalog(rows, mode, activated):
+    if activated is None:
+        return []
+    return [x for x in rows if x.authorized and
+            (mode=="both" or (mode=="new" and x.published_at>=activated)
+             or (mode=="catalog" and x.published_at<activated))]
+
+async def planner_loop():
+    while True:
+        try:
+            state = planner_state()
+            settings = get_settings()
+            now = int(time.time())
+            if state["running"] and (state["last_run"] is None or now-state["last_run"]>=settings.interval_minutes*60):
+                with db() as c:
+                    c.execute("UPDATE planner SET last_run=? WHERE id=1",(now,))
+                    row = c.execute("SELECT data FROM authorized_catalog WHERE id=1").fetchone()
+                entries = [CatalogEntry.model_validate(x) for x in json.loads(row[0])] if row else []
+                eligible = filter_catalog(entries,settings.discovery_mode,state["activated_at"])
+                profile = status.get("profile")
+                if not eligible:
+                    log_plan("Aucun contenu autorisé correspondant au mode choisi")
+                elif not profile:
+                    log_plan("Profil C411 indisponible")
+                else:
+                    context = await simulation_context()
+                    chosen = select([Candidate(**x.model_dump(exclude={"published_at","title"})) for x in eligible],
+                                    settings,existing_hashes=context["existing_hashes"],
+                                    used_bytes=context["used_bytes"],free_bytes=context["free_bytes"],
+                                    active_downloads=context["active_downloads"],account_freeleech=profile["freeleech"],
+                                    download_allowed=profile["allowed"])
+                    if planner_state()["running"]:
+                        log_plan("Prévisualisation terminée — aucun téléchargement",len(chosen),sum(x.size for x in chosen))
+        except Exception as e:
+            log_plan("Prévisualisation indisponible : "+type(e).__name__)
+        await asyncio.sleep(5)
