@@ -111,7 +111,7 @@ async def lifespan(app):
         planner_task.cancel()
         await asyncio.gather(task, planner_task, return_exceptions=True)
 
-app = FastAPI(title="Zenarr", version="0.1.7.1-alpha", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Zenarr", version="0.1.8-alpha", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 @app.get("/", dependencies=[Depends(auth)])
 def home():
@@ -651,3 +651,71 @@ def authorized_torznab_matches(payload, entries):
             continue
     return matched
 
+
+class MetadataCheck(BaseModel):
+    title: str = Field(min_length=1,max_length=200)
+    infohash: str = Field(pattern=r"^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$")
+
+def inspect_known_metadata(payload, expected_hash):
+    """Report metadata for a single already-known hash; never expose retrieval URLs."""
+    from xml.etree import ElementTree as ET
+    from email.utils import parsedate_to_datetime
+    from decimal import Decimal
+    summary = summarize_torznab_metadata(payload)
+    for item in ET.fromstring(payload).findall("./channel/item"):
+        attrs = {}
+        for node in item:
+            if node.tag.rsplit("}",1)[-1]=="attr" and node.get("name"):
+                attrs.setdefault(node.get("name").lower(),[]).append(node.get("value",""))
+        hashes = {v.lower() for v in attrs.get("infohash",[])}
+        if hashes != {expected_hash.lower()}:
+            continue
+        def number(name, fallback=None):
+            try:
+                value = int((attrs.get(name) or [fallback])[0])
+                return value if value >= 0 else None
+            except (TypeError,ValueError):
+                return None
+        published = None
+        try:
+            date = parsedate_to_datetime(item.findtext("pubDate") or "")
+            if date.tzinfo is not None:
+                published = int(date.timestamp())
+        except (ValueError,TypeError,OverflowError):
+            pass
+        freeleech = None
+        try:
+            factor = Decimal((attrs.get("downloadvolumefactor") or ["NaN"])[0])
+            if factor.is_finite() and factor >= 0:
+                freeleech = factor == 0
+        except ArithmeticError:
+            pass
+        categories = sorted({int(x) for x in attrs.get("category",[]) if x.isascii() and x.isdigit() and len(x)<=8})
+        return {"matched":True,"sample_count":summary["sample_count"],
+                "infohash":expected_hash.lower(),"size":number("size",item.findtext("size")),
+                "categories":categories,"published_at":published,"freeleech":freeleech,
+                "authorized":False}
+    return {"matched":False,"sample_count":summary["sample_count"],"authorized":False}
+
+@app.post("/api/connections/check-known-metadata", dependencies=[Depends(auth)])
+async def check_known_metadata(data: MetadataCheck, request: Request):
+    if request.headers.get("sec-fetch-site")=="cross-site":
+        raise HTTPException(403,"Requête intersite refusée")
+    key = connection("C411_API_KEY")
+    if not key:
+        raise HTTPException(400,"Clé API manquante")
+    try:
+        async with httpx.AsyncClient(timeout=15,follow_redirects=False) as c:
+            async with c.stream("GET","https://c411.org/api",
+                params={"t":"search","q":data.title,"limit":10,"apikey":key}) as response:
+                response.raise_for_status()
+                payload = bytearray()
+                async for chunk in response.aiter_bytes():
+                    payload.extend(chunk)
+                    if len(payload)>2000000:
+                        raise ValueError("Response too large")
+        return inspect_known_metadata(bytes(payload),data.infohash)
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(502,"Torznab HTTP "+str(e.response.status_code))
+    except Exception as e:
+        raise HTTPException(502,"Torznab : "+type(e).__name__)
