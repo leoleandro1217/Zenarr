@@ -221,3 +221,27 @@ async def test_c411():
         raise HTTPException(502,"C411 HTTP "+str(e.response.status_code))
     except Exception:
         raise HTTPException(502,"C411 connection failed")
+
+# Read-only Torznab capability probe. No search or download links are exposed.
+@app.post("/api/connections/test-torznab", dependencies=[Depends(auth)])
+async def test_torznab():
+    from xml.etree import ElementTree as ET
+    key = connection("C411_API_KEY")
+    if not key:
+        raise HTTPException(400,"API key missing")
+    try:
+        async with httpx.AsyncClient(timeout=15, follow_redirects=False) as c:
+            r = await c.get("https://c411.org/api",params={"t":"caps"},headers={"Authorization":"Bearer "+key})
+            r.raise_for_status()
+        if len(r.content)>1000000 or b"<!DOCTYPE" in r.content.upper() or b"<!ENTITY" in r.content.upper():
+            raise ValueError()
+        root = ET.fromstring(r.content)
+        if root.tag != "caps":
+            raise ValueError()
+        return {"ok":True,"search_modes":[{"name":x.tag,"available":x.get("available"),"supportedParams":x.get("supportedParams")} for x in root.findall("./searching/*")],
+                "limits":root.find("limits").attrib if root.find("limits") is not None else {},
+                "categories":[{"id":x.get("id"),"name":x.get("name")} for x in root.findall("./categories/category")]}
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(502,"Torznab HTTP "+str(e.response.status_code))
+    except Exception:
+        raise HTTPException(502,"Torznab capabilities unavailable; endpoint or authentication may differ")
